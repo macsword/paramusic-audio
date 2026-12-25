@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: paramusic-audio
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: AUDIO_API_SECRET
+        generateValue: true
+      - key: CACHE_MAX_MB
+        value: "512"
