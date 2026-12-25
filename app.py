@@ -1,4 +1,9 @@
 import asyncio
+import difflib
+import hashlib
+import html
+import unicodedata
+import urllib.parse
 import base64
 import hmac
 import json
@@ -42,7 +47,8 @@ if _cookies_b64:
     except Exception:
         COOKIES_PATH = None
 
-app = FastAPI(title="ParaMusic Audio Microservice", version="1.0.0")
+SERVICE_VERSION = "2.0.0"
+app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -304,6 +310,8 @@ async def health():
         "cache_max_mb": CACHE_MAX_MB,
         "pot_server": check_pot_server(),
         "auth_enabled": bool(AUDIO_API_SECRET),
+        "version": SERVICE_VERSION,
+        "sources": ["invidious", "soundcloud"] + (["youtube"] if COOKIES_PATH else []),
     }
 
 
@@ -396,3 +404,378 @@ async def search_youtube(
             "cover": cover,
         })
     return JSONResponse({"items": items})
+
+
+# ---------------------------------------------------------------------------
+# /stream-track : cookie-free full-track resolution by artist + title (+ ytId)
+#   1. Invidious public API (YouTube audio proxied by the instance, no cookies)
+#   2. SoundCloud via yt-dlp (full-length, non-DRM, non-preview uploads only)
+#   3. YouTube via yt-dlp (only when YTDLP_COOKIES_B64 is configured)
+# ---------------------------------------------------------------------------
+
+FFPROBE_BIN = os.environ.get("FFPROBE_BIN") or shutil.which("ffprobe") or "ffprobe"
+INVIDIOUS_BASES = [
+    b.strip().rstrip("/")
+    for b in os.environ.get("INVIDIOUS_BASES", "https://yt.chocolatemoo53.com").split(",")
+    if b.strip()
+]
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+MIN_FULL_BYTES = 450 * 1024
+
+_BAD_WORDS = [
+    "slowed", "sped up", "spedup", "speed up", "speedup", "reverb", "remix", "cover", "karaoke",
+    "instrumental", "nightcore", "bass boosted", "bass boost", "8d", "mashup", "flip", "bootleg",
+    "edit", "edits", "flips", "vip", "live", "acoustic", "piano", "tribute", "reaction", "loop", "extended", "tutorial",
+    "lesson", "teaser", "snippet", "preview", "acapella", "a capella", "vocals only", "chipmunk",
+    "daycore", "remake", "parody", "type beat", "concert", "session", "unplugged", "demo",
+    "remixes", "mix", "version", "1 hour", "hour", "کاور", "ریمیکس", "بیکلام", "بی کلام", "اجرای زنده",
+]
+
+
+def _norm(s: str) -> str:
+    s = html.unescape(s or "")
+    s = unicodedata.normalize("NFKC", s).lower()
+    s = s.replace("ي", "ی").replace("ك", "ک").replace("’", "'").replace("`", "'")
+    s = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", s)  # drop bracketed qualifiers
+    s = re.sub(r"\b(feat|ft|featuring)\b.*$", " ", s)
+    s = re.sub(r"[^\w\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _bad_flags(text: str) -> set:
+    t = html.unescape(text or "").lower()
+    out = set()
+    for w in _BAD_WORDS:
+        if re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", t) if w.isascii() else (w in t):
+            out.add(w)
+    return out
+
+
+def _sim(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def score_candidate(artist: str, title: str, expected: float, cand_title: str, cand_author: str, cand_dur: float) -> Optional[float]:
+    """Return a score (higher is better) or None if the candidate must be rejected."""
+    cand_dur = float(cand_dur or 0)
+    if cand_dur and cand_dur <= 35:
+        return None
+    if expected >= 60 and cand_dur:
+        if cand_dur < max(60.0, expected * 0.75):
+            return None
+        if cand_dur > expected * 1.6 + 30:
+            return None
+    elif cand_dur and cand_dur > 15 * 60:
+        return None
+
+    requested = f"{artist} {title}"
+    extra_bad = _bad_flags(cand_title) - _bad_flags(requested)
+    if extra_bad:
+        return None
+
+    nt, na = _norm(title), _norm(artist)
+    ct, ca = _norm(cand_title), _norm(cand_author)
+    title_in = bool(nt) and (nt in ct or _sim(nt, ct) > 0.75)
+    if not title_in:
+        parts = re.split(r"\s[-–—|]\s", html.unescape(cand_title or ""))
+        title_in = any(_sim(nt, _norm(p)) > 0.8 for p in parts)
+    if not title_in:
+        return None
+    artist_tokens = [w for w in na.split() if len(w) > 1]
+    hay = f"{ct} {ca}"
+    artist_hit = (not artist_tokens) or any(w in hay for w in artist_tokens) or _sim(na, ca) > 0.7
+    if not artist_hit:
+        return None
+
+    score = 1.0 + _sim(nt, ct)
+    if "topic" in (cand_author or "").lower():
+        score += 0.6  # auto-generated album audio: exact studio track
+    if "official audio" in (cand_title or "").lower():
+        score += 0.4
+    if expected >= 60 and cand_dur:
+        diff = abs(cand_dur - expected)
+        score += max(0.0, 1.0 - diff / max(30.0, expected * 0.25))
+    return score
+
+
+def _http_json(url: str, timeout: float = 15.0):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _http_download(url: str, dest: Path, timeout: float = 60.0, max_bytes: int = 80 * 1024 * 1024) -> int:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype or "application/json" in ctype:
+            raise RuntimeError(f"unexpected content-type {ctype}")
+        with open(dest, "wb") as f:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError("file too large")
+                f.write(chunk)
+    return total
+
+
+async def probe_duration(path: Path) -> float:
+    rc, out, _ = await run_cmd(
+        [FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        timeout=20.0,
+    )
+    try:
+        return float(out.strip().splitlines()[0])
+    except Exception:
+        return 0.0
+
+
+async def finalize_audio(src: Path, target: Path, expected: float) -> Tuple[bool, str]:
+    """Validate a downloaded file is a full track and store it as faststart M4A at target."""
+    if not src.is_file():
+        return False, "missing file"
+    size = src.stat().st_size
+    if size < MIN_FULL_BYTES:
+        return False, f"too small ({size} bytes)"
+    dur = await probe_duration(src)
+    if dur and dur <= 35:
+        return False, f"preview duration {dur:.0f}s"
+    if expected >= 60 and dur and dur < max(60.0, expected * 0.7):
+        return False, f"short duration {dur:.0f}s vs expected {expected:.0f}s"
+    with open(src, "rb") as f:
+        head = f.read(12)
+    is_mp4 = len(head) >= 8 and head[4:8] == b"ftyp"
+    tmp_out = target.with_name(target.stem + ".part.m4a")
+    rc, err = 1, ""
+    if is_mp4:
+        rc, _, err = await run_cmd(
+            [FFMPEG_BIN, "-y", "-i", str(src), "-vn", "-c:a", "copy", "-movflags", "+faststart", str(tmp_out)],
+            timeout=60.0,
+        )
+    if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < MIN_FULL_BYTES:
+        tmp_out.unlink(missing_ok=True)
+        rc, _, err = await run_cmd(
+            [FFMPEG_BIN, "-y", "-i", str(src), "-vn", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out)],
+            timeout=120.0,
+        )
+    if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < MIN_FULL_BYTES:
+        tmp_out.unlink(missing_ok=True)
+        return False, f"ffmpeg failed: {err[-150:]}"
+    os.replace(tmp_out, target)
+    if src != target:
+        src.unlink(missing_ok=True)
+    return True, f"{dur:.0f}s"
+
+
+async def try_invidious(artist: str, title: str, expected: float, yt_id: str, target: Path, tmp_prefix: str) -> Tuple[bool, str]:
+    errors = []
+    for base in INVIDIOUS_BASES:
+        candidates: list = []
+        if yt_id and YT_ID_RE.match(yt_id):
+            candidates.append((99.0, yt_id, "ytId"))
+        if artist or title:
+            try:
+                q = urllib.parse.quote(f"{artist} {title}".strip())
+                res = await asyncio.to_thread(_http_json, f"{base}/api/v1/search?type=video&q={q}", 15.0)
+                scored = []
+                for rr in res if isinstance(res, list) else []:
+                    if rr.get("type") != "video" or not rr.get("videoId"):
+                        continue
+                    if yt_id and rr.get("videoId") == yt_id:
+                        continue
+                    sc = score_candidate(artist, title, expected, rr.get("title") or "", rr.get("author") or "", rr.get("lengthSeconds") or 0)
+                    if sc is not None:
+                        scored.append((sc, rr["videoId"], rr.get("title") or ""))
+                scored.sort(key=lambda x: -x[0])
+                candidates += scored[:4]
+            except Exception as e:
+                errors.append(f"{base} search: {str(e)[:80]}")
+                if not candidates:
+                    continue
+        for _sc, vid, label in candidates:
+            for itag in ("140", "139", "251"):
+                tmp = CACHE_DIR / f"{tmp_prefix}-inv-{vid}-{itag}.bin"
+                try:
+                    await asyncio.to_thread(
+                        _http_download, f"{base}/latest_version?id={vid}&itag={itag}&local=true", tmp, 75.0
+                    )
+                except Exception as e:
+                    errors.append(f"{vid}/{itag}: {str(e)[:60]}")
+                    tmp.unlink(missing_ok=True)
+                    continue
+                ok, why = await finalize_audio(tmp, target, expected)
+                if ok:
+                    return True, f"invidious:{vid}:{label}"
+                errors.append(f"{vid}/{itag}: {why}")
+                if "duration" in why or "small" in why:
+                    break
+    return False, " | ".join(errors[-4:]) or "no invidious candidates"
+
+
+async def try_soundcloud(artist: str, title: str, expected: float, target: Path, tmp_prefix: str) -> Tuple[bool, str]:
+    q = f"{artist} {title}".strip()
+    rc, out, err = await run_cmd(
+        [YTDLP_BIN, "--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "15", f"scsearch10:{q}"],
+        timeout=40.0,
+    )
+    if rc != 0 and not out.strip():
+        return False, f"sc search failed: {err.strip()[-120:]}"
+    scored = []
+    for line in out.splitlines():
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        url = e.get("url") or e.get("webpage_url")
+        if not url:
+            continue
+        sc = score_candidate(artist, title, expected, e.get("title") or "", e.get("uploader") or "", e.get("duration") or 0)
+        if sc is not None:
+            scored.append((sc, url, e.get("title") or ""))
+    scored.sort(key=lambda x: -x[0])
+    errors = []
+    for _sc, url, label in scored[:4]:
+        out_tpl = str(CACHE_DIR / f"{tmp_prefix}-sc.%(ext)s")
+        for p in CACHE_DIR.glob(f"{tmp_prefix}-sc.*"):
+            p.unlink(missing_ok=True)
+        rc, _, err = await run_cmd(
+            [YTDLP_BIN, "--no-playlist", "--no-warnings", "--no-part", "--socket-timeout", "15",
+             "--concurrent-fragments", "8", "-f", "bestaudio", "-o", out_tpl, url],
+            timeout=90.0,
+        )
+        files = [p for p in CACHE_DIR.glob(f"{tmp_prefix}-sc.*") if p.is_file() and not p.name.endswith(".ytdl")]
+        if rc != 0 or not files:
+            last = err.strip().splitlines()[-1] if err.strip() else f"rc {rc}"
+            errors.append(f"{label[:40]}: {last[-80:]}")
+            continue
+        ok, why = await finalize_audio(files[0], target, expected)
+        if ok:
+            return True, f"soundcloud:{label}"
+        errors.append(f"{label[:40]}: {why}")
+    for p in CACHE_DIR.glob(f"{tmp_prefix}-sc.*"):
+        p.unlink(missing_ok=True)
+    return False, " | ".join(errors[-3:]) or "no full-length soundcloud match"
+
+
+def track_cache_path(artist: str, title: str, yt_id: str) -> Path:
+    if artist or title:
+        key = "t:" + _norm(artist) + "|" + _norm(title)
+    else:
+        key = "y:" + yt_id
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:24]
+    return CACHE_DIR / f"trk-{digest}.m4a"
+
+
+async def resolve_track(artist: str, title: str, expected: float, yt_id: str) -> Tuple[Path, bool, str]:
+    target = track_cache_path(artist, title, yt_id)
+    if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
+        os.utime(target, None)
+        return target, True, "cache"
+
+    lock_key = target.name
+    lock = _locks.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _locks[lock_key] = lock
+    async with lock:
+        if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
+            os.utime(target, None)
+            return target, True, "cache"
+        tmp_prefix = f".tmp-trk-{uuid.uuid4().hex[:8]}"
+        notes = []
+        try:
+            ok, info = await try_invidious(artist, title, expected, yt_id, target, tmp_prefix)
+            if ok:
+                evict_lru_cache()
+                return target, False, info
+            notes.append("invidious: " + info)
+            if artist or title:
+                ok, info = await try_soundcloud(artist, title, expected, target, tmp_prefix)
+                if ok:
+                    evict_lru_cache()
+                    return target, False, info
+                notes.append("soundcloud: " + info)
+            if COOKIES_PATH and yt_id and YT_ID_RE.match(yt_id):
+                try:
+                    p = await download_m4a(yt_id)
+                    return p, False, "youtube"
+                except HTTPException as e:
+                    notes.append("youtube: " + str(e.detail)[:120])
+            raise HTTPException(status_code=502, detail="No full-track source succeeded: " + " || ".join(notes)[:600])
+        finally:
+            for p in CACHE_DIR.glob(f"{tmp_prefix}*"):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+@app.api_route("/stream-track", methods=["GET", "HEAD"])
+async def stream_track(
+    request: Request,
+    artist: str = Query("", max_length=200),
+    title: str = Query("", max_length=300),
+    duration: float = Query(0, ge=0),
+    ytId: str = Query("", max_length=20),
+):
+    verify_auth(request)
+    artist, title, ytId = artist.strip(), title.strip(), ytId.strip()
+    if ytId and not YT_ID_RE.match(ytId):
+        ytId = ""
+    if not (artist or title or ytId):
+        raise HTTPException(status_code=400, detail="artist/title or ytId required")
+
+    path, cache_hit, source = await resolve_track(artist, title, float(duration or 0), ytId)
+    file_size = path.stat().st_size
+    base_headers = {
+        "Content-Type": "audio/mp4",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400",
+        "ETag": f'"{path.stem}-{file_size}"',
+        "X-ParaMusic-Cache": "HIT" if cache_hit else "MISS",
+        "X-ParaMusic-Source": source.split(":")[0],
+    }
+    if request.method == "HEAD":
+        base_headers["Content-Length"] = str(file_size)
+        return Response(status_code=200, headers=base_headers)
+    range_header = request.headers.get("range")
+    if range_header:
+        parsed = parse_range_header(range_header, file_size)
+        if not parsed:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"})
+        start, end = parsed
+        length = end - start + 1
+        base_headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+        base_headers["Content-Length"] = str(length)
+        return StreamingResponse(file_chunk_stream(path, start, length), status_code=206, headers=base_headers, media_type="audio/mp4")
+    base_headers["Content-Length"] = str(file_size)
+    return StreamingResponse(file_chunk_stream(path, 0, file_size), status_code=200, headers=base_headers, media_type="audio/mp4")
+
+
+@app.get("/resolve-track")
+async def resolve_track_info(
+    request: Request,
+    artist: str = Query("", max_length=200),
+    title: str = Query("", max_length=300),
+    duration: float = Query(0, ge=0),
+    ytId: str = Query("", max_length=20),
+):
+    """Resolve + cache a track and report source, size and duration (diagnostics)."""
+    verify_auth(request)
+    ytId = ytId.strip() if YT_ID_RE.match(ytId.strip() or "") else ""
+    t0 = time.time()
+    path, hit, source = await resolve_track(artist.strip(), title.strip(), float(duration or 0), ytId)
+    return {
+        "ok": True,
+        "cache_hit": hit,
+        "source": source,
+        "bytes": path.stat().st_size,
+        "duration": round(await probe_duration(path), 1),
+        "elapsed": round(time.time() - t0, 2),
+    }
