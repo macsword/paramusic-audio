@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import urllib.request
@@ -74,7 +75,7 @@ def active_sources() -> list:
     return ["invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.1.0"
+SERVICE_VERSION = "2.1.1"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -183,21 +184,39 @@ def parse_range_header(range_header: str, file_size: int) -> Optional[Tuple[int,
     return start, end
 
 
+def _log(msg: str) -> None:
+    print(f"[pm {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _tail(err: str, n: int = 300) -> str:
+    lines = [ln.strip() for ln in (err or "").strip().splitlines() if ln.strip()]
+    return " / ".join(lines[-3:])[-n:]
+
+
 async def run_cmd(args: list[str], timeout: float = 90.0) -> Tuple[int, str, str]:
+    # Own session so a timeout kills yt-dlp together with any node/ffmpeg children.
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        return 124, "", "Command timed out"
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except Exception:
+            stdout_b, stderr_b = b"", b""
+        tail = (stderr_b or b"").decode("utf-8", "replace")
+        return 124, (stdout_b or b"").decode("utf-8", "replace"), ("Command timed out " + tail).strip()
     return proc.returncode or 0, stdout_b.decode("utf-8", "replace"), stderr_b.decode("utf-8", "replace")
 
 
@@ -229,13 +248,11 @@ async def download_m4a(yt_id: str) -> Path:
     # Try clients one at a time. Combining clients can abort the whole
     # extraction when any one of them hits YouTube's bot check.
     m4a_fmt = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[protocol=m3u8_native]/bestaudio"
+    # v2.1.1: at most two fast clients, each capped at 28s, so a failing
+    # request answers (and falls back) within ~1 minute instead of hanging.
     strategies = [
+        ["--extractor-args", "youtube:player_client=default", "-f", m4a_fmt],
         ["--extractor-args", "youtube:player_client=visionos", "-f", m4a_fmt],
-        ["--extractor-args", "youtube:player_client=ios_producer", "-f", m4a_fmt],
-        ["--extractor-args", "youtube:player_client=web_safari", "-f", m4a_fmt],
-        ["--extractor-args", "youtube:player_client=default,web_safari", "-f", m4a_fmt],
-        ["--extractor-args", "youtube:player_client=tv", "-f", "234/233/bestaudio[protocol=m3u8_native]/bestaudio"],
-        ["--extractor-args", "youtube:player_client=android", "-f", m4a_fmt],
     ]
 
     last_err = ""
@@ -252,13 +269,17 @@ async def download_m4a(yt_id: str) -> Path:
         for strat in strategies:
             cleanup_tmps()
             cmd = base_args + strat + ["-o", out_tpl, url]
-            rc, _out, err = await run_cmd(cmd, timeout=90.0)
+            client = strat[1].split("player_client=", 1)[-1] if len(strat) > 1 else "?"
+            t_start = time.time()
+            _log(f"yt-dlp start vid={yt_id} client={client} cookies={bool(COOKIES_PATH)}")
+            rc, _out, err = await run_cmd(cmd, timeout=28.0)
             candidates = [p for p in CACHE_DIR.glob(f"{tmp_prefix}.*") if p.is_file() and p.suffix.lower() != ".ytdl" and p.stat().st_size > 16384]
+            size = candidates[0].stat().st_size if candidates else 0
+            _log(f"yt-dlp end vid={yt_id} client={client} rc={rc} bytes={size} t={time.time() - t_start:.1f}s stderr={_tail(err)}")
             if rc == 0 and candidates:
                 downloaded_file = candidates[0]
                 break
             one = err.strip().splitlines()[-1] if err.strip() else f"yt-dlp exited {rc}"
-            client = strat[1].split("player_client=", 1)[-1] if len(strat) > 1 else "?"
             last_err = (last_err + " | " if last_err else "") + client + ": " + one
 
         if not downloaded_file:
@@ -636,7 +657,7 @@ async def try_invidious(artist: str, title: str, expected: float, yt_id: str, ta
                 tmp = CACHE_DIR / f"{tmp_prefix}-inv-{vid}-{itag}.bin"
                 try:
                     await asyncio.to_thread(
-                        _http_download, f"{base}/latest_version?id={vid}&itag={itag}&local=true", tmp, 75.0
+                        _http_download, f"{base}/latest_version?id={vid}&itag={itag}&local=true", tmp, 30.0
                     )
                 except Exception as e:
                     errors.append(f"{vid}/{itag}: {str(e)[:60]}")
@@ -655,7 +676,7 @@ async def try_soundcloud(artist: str, title: str, expected: float, target: Path,
     q = f"{artist} {title}".strip()
     rc, out, err = await run_cmd(
         [YTDLP_BIN, "--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "15", f"scsearch10:{q}"],
-        timeout=40.0,
+        timeout=28.0,
     )
     if rc != 0 and not out.strip():
         return False, f"sc search failed: {err.strip()[-120:]}"
@@ -680,7 +701,7 @@ async def try_soundcloud(artist: str, title: str, expected: float, target: Path,
         rc, _, err = await run_cmd(
             [YTDLP_BIN, "--no-playlist", "--no-warnings", "--no-part", "--socket-timeout", "15",
              "--concurrent-fragments", "8", "-f", "bestaudio", "-o", out_tpl, url],
-            timeout=90.0,
+            timeout=28.0,
         )
         files = [p for p in CACHE_DIR.glob(f"{tmp_prefix}-sc.*") if p.is_file() and not p.name.endswith(".ytdl")]
         if rc != 0 or not files:
@@ -709,7 +730,10 @@ async def _youtube_search_candidates(artist: str, title: str, expected: float, y
         "--cookies", str(COOKIES_PATH),
         f"ytsearch5:{q} official audio",
     ]
-    rc, out, err = await run_cmd(cmd, timeout=35.0)
+    t_start = time.time()
+    _log(f"ytsearch start q={q!r}")
+    rc, out, err = await run_cmd(cmd, timeout=28.0)
+    _log(f"ytsearch end rc={rc} t={time.time() - t_start:.1f}s out_bytes={len(out)} stderr={_tail(err)}")
     if rc == 0 and out.strip():
         try:
             entries = json.loads(out).get("entries") or []
@@ -812,19 +836,24 @@ async def resolve_track(artist: str, title: str, expected: float, yt_id: str) ->
         tmp_prefix = f".tmp-trk-{uuid.uuid4().hex[:8]}"
         notes = []
         try:
+            t_res = time.time()
+            _log(f"resolve start artist={artist!r} title={title!r} ytId={yt_id!r} expected={expected:.0f} cookies={cookies_configured()}")
             if cookies_configured():
                 ok, info = await try_youtube_cookies(artist, title, expected, yt_id, target)
+                _log(f"youtube_cookies result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
                 if ok:
                     evict_lru_cache()
                     return target, False, info
                 notes.append("youtube_cookies: " + info)
             ok, info = await try_invidious(artist, title, expected, yt_id, target, tmp_prefix)
+            _log(f"invidious result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
             if ok:
                 evict_lru_cache()
                 return target, False, info
             notes.append("invidious: " + info)
             if artist or title:
                 ok, info = await try_soundcloud(artist, title, expected, target, tmp_prefix)
+                _log(f"soundcloud result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
                 if ok:
                     evict_lru_cache()
                     return target, False, info
