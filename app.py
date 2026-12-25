@@ -61,6 +61,26 @@ if COOKIES_PATH is None:
             COOKIES_PATH = None
 
 
+def cookie_diagnostics() -> dict:
+    """Non-secret summary of the loaded cookies file (names only, never values)."""
+    info: dict = {"loaded": cookies_configured()}
+    try:
+        if COOKIES_PATH and COOKIES_PATH.is_file():
+            names = []
+            for line in COOKIES_PATH.read_text(errors="replace").splitlines():
+                l = line[len("#HttpOnly_"):] if line.startswith("#HttpOnly_") else line
+                parts = l.split("	")
+                if len(parts) >= 7 and "youtube" in parts[0]:
+                    names.append(parts[5])
+            info["youtube_cookie_count"] = len(names)
+            info["has_login_info"] = "LOGIN_INFO" in names
+            info["has_sid"] = "SID" in names or "__Secure-3PSID" in names
+            info["bytes"] = COOKIES_PATH.stat().st_size
+    except Exception as e:
+        info["error"] = type(e).__name__
+    return info
+
+
 def cookies_configured() -> bool:
     """True when a non-empty YouTube cookies file is available for yt-dlp."""
     try:
@@ -75,7 +95,7 @@ def active_sources() -> list:
     return ["invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.1.1"
+SERVICE_VERSION = "2.1.2"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -281,6 +301,9 @@ async def download_m4a(yt_id: str) -> Path:
                 break
             one = err.strip().splitlines()[-1] if err.strip() else f"yt-dlp exited {rc}"
             last_err = (last_err + " | " if last_err else "") + client + ": " + one
+            if "not a bot" in err:
+                _log(f"yt-dlp bot-check vid={yt_id}; skipping remaining clients")
+                break
 
         if not downloaded_file:
             raise HTTPException(status_code=502, detail=f"Failed to fetch audio: {last_err}")
@@ -361,6 +384,7 @@ async def health():
         "auth_enabled": bool(AUDIO_API_SECRET),
         "version": SERVICE_VERSION,
         "cookies_configured": cookies_configured(),
+        "cookies": cookie_diagnostics(),
         "sources": active_sources(),
     }
 
@@ -778,10 +802,11 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
 
     # If a direct ytId was given, only search YouTube after that ytId fails.
     can_search_later = bool(candidates) and bool(artist or title)
+    bot_checked = False
     idx = 0
     while True:
         if idx >= len(candidates):
-            if can_search_later:
+            if can_search_later and not bot_checked:
                 can_search_later = False
                 candidates += await _youtube_search_candidates(artist, title, expected, yt_id, errors)
             if idx >= len(candidates):
@@ -792,6 +817,10 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
             src = await download_m4a(vid)
         except HTTPException as e:
             errors.append(f"{vid}: {str(e.detail)[:140]}")
+            if "not a bot" in str(e.detail):
+                bot_checked = True
+                _log("youtube_cookies: bot-check from YouTube; not trying more candidates")
+                break
             continue
         except Exception as e:
             errors.append(f"{vid}: {str(e)[:100]}")
