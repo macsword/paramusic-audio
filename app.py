@@ -58,10 +58,14 @@ def get_yt_dlp_version() -> str:
     global _yt_dlp_version
     if _yt_dlp_version is None:
         try:
-            out = subprocess.check_output([YTDLP_BIN, "--version"], text=True, timeout=5).strip()
+            out = subprocess.check_output([YTDLP_BIN, "--version"], text=True, timeout=15).strip()
             _yt_dlp_version = out or "unknown"
         except Exception:
-            _yt_dlp_version = "unknown"
+            try:
+                import yt_dlp
+                _yt_dlp_version = getattr(yt_dlp.version, "__version__", "unknown")
+            except Exception:
+                _yt_dlp_version = "unknown"
     return _yt_dlp_version
 
 
@@ -188,20 +192,16 @@ async def download_m4a(yt_id: str) -> Path:
     if COOKIES_PATH and COOKIES_PATH.is_file():
         base_args += ["--cookies", str(COOKIES_PATH)]
 
-    # Strategy chain: fast direct M4A first, then HLS AAC remux, then mweb/web fallback
+    # Try clients one at a time. Combining clients can abort the whole
+    # extraction when any one of them hits YouTube's bot check.
+    m4a_fmt = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[protocol=m3u8_native]/bestaudio"
     strategies = [
-        [
-            "--extractor-args", "youtube:player_client=default,web_safari",
-            "-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[protocol=m3u8_native]/bestaudio",
-        ],
-        [
-            "--extractor-args", "youtube:player_client=default,web_safari",
-            "-f", "234/233/bestaudio[protocol=m3u8_native]/bestaudio",
-        ],
-        [
-            "--extractor-args", "youtube:player_client=mweb,tv_simply,web_safari",
-            "-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
-        ],
+        ["--extractor-args", "youtube:player_client=visionos", "-f", m4a_fmt],
+        ["--extractor-args", "youtube:player_client=ios_producer", "-f", m4a_fmt],
+        ["--extractor-args", "youtube:player_client=web_safari", "-f", m4a_fmt],
+        ["--extractor-args", "youtube:player_client=default,web_safari", "-f", m4a_fmt],
+        ["--extractor-args", "youtube:player_client=tv", "-f", "234/233/bestaudio[protocol=m3u8_native]/bestaudio"],
+        ["--extractor-args", "youtube:player_client=android", "-f", m4a_fmt],
     ]
 
     last_err = ""
@@ -223,7 +223,9 @@ async def download_m4a(yt_id: str) -> Path:
             if rc == 0 and candidates:
                 downloaded_file = candidates[0]
                 break
-            last_err = err.strip().splitlines()[-1] if err.strip() else f"yt-dlp exited {rc}"
+            one = err.strip().splitlines()[-1] if err.strip() else f"yt-dlp exited {rc}"
+            client = strat[1].split("player_client=", 1)[-1] if len(strat) > 1 else "?"
+            last_err = (last_err + " | " if last_err else "") + client + ": " + one
 
         if not downloaded_file:
             raise HTTPException(status_code=502, detail=f"Failed to fetch audio: {last_err}")
