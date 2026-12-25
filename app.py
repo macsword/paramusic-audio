@@ -40,14 +40,42 @@ COOKIES_PATH: Optional[Path] = None
 _cookies_b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
 if _cookies_b64:
     try:
-        _cp = Path("/tmp/pm-cookies.txt")
-        _cp.write_bytes(base64.b64decode(_cookies_b64))
-        os.chmod(_cp, 0o600)
-        COOKIES_PATH = _cp
+        _decoded = base64.b64decode(_cookies_b64)
+        if _decoded.strip():
+            _cp = Path("/tmp/pm-cookies.txt")
+            _cp.write_bytes(_decoded)
+            os.chmod(_cp, 0o600)
+            COOKIES_PATH = _cp
     except Exception:
         COOKIES_PATH = None
+if COOKIES_PATH is None:
+    # Alternatively point YTDLP_COOKIES_FILE at a Netscape cookies file (e.g. a Render secret file)
+    _cookies_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if _cookies_file:
+        try:
+            _fp = Path(_cookies_file)
+            if _fp.is_file() and _fp.stat().st_size > 0:
+                COOKIES_PATH = _fp
+        except OSError:
+            COOKIES_PATH = None
 
-SERVICE_VERSION = "2.0.0"
+
+def cookies_configured() -> bool:
+    """True when a non-empty YouTube cookies file is available for yt-dlp."""
+    try:
+        return bool(COOKIES_PATH and COOKIES_PATH.is_file() and COOKIES_PATH.stat().st_size > 0)
+    except OSError:
+        return False
+
+
+def active_sources() -> list:
+    if cookies_configured():
+        return ["youtube_cookies", "invidious", "soundcloud"]
+    return ["invidious", "soundcloud"]
+
+
+SERVICE_VERSION = "2.1.0"
+APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
     CORSMiddleware,
@@ -311,7 +339,8 @@ async def health():
         "pot_server": check_pot_server(),
         "auth_enabled": bool(AUDIO_API_SECRET),
         "version": SERVICE_VERSION,
-        "sources": ["invidious", "soundcloud"] + (["youtube"] if COOKIES_PATH else []),
+        "cookies_configured": cookies_configured(),
+        "sources": active_sources(),
     }
 
 
@@ -407,10 +436,14 @@ async def search_youtube(
 
 
 # ---------------------------------------------------------------------------
-# /stream-track : cookie-free full-track resolution by artist + title (+ ytId)
-#   1. Invidious public API (YouTube audio proxied by the instance, no cookies)
-#   2. SoundCloud via yt-dlp (full-length, non-DRM, non-preview uploads only)
-#   3. YouTube via yt-dlp (only when YTDLP_COOKIES_B64 is configured)
+# /stream-track : full-track resolution by artist + title (+ ytId)
+#   With YouTube cookies configured (YTDLP_COOKIES_B64 / YTDLP_COOKIES_FILE):
+#     1. YouTube via yt-dlp with --cookies (ytId directly, else ytsearch5 + scoring)
+#     2. Invidious public API (YouTube audio proxied by the instance, no cookies)
+#     3. SoundCloud via yt-dlp (full-length, non-DRM, non-preview uploads only)
+#   Without cookies:
+#     1. Invidious
+#     2. SoundCloud
 # ---------------------------------------------------------------------------
 
 FFPROBE_BIN = os.environ.get("FFPROBE_BIN") or shutil.which("ffprobe") or "ffprobe"
@@ -663,6 +696,95 @@ async def try_soundcloud(artist: str, title: str, expected: float, target: Path,
     return False, " | ".join(errors[-3:]) or "no full-length soundcloud match"
 
 
+async def _youtube_search_candidates(artist: str, title: str, expected: float, yt_id: str, errors: list) -> list:
+    """Search YouTube (ytsearch5) with cookies and return up to 3 scored (vid, title) candidates."""
+    out_list: list = []
+    q = f"{artist} {title}".strip()
+    cmd = [
+        YTDLP_BIN,
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--socket-timeout", "15",
+        "--cookies", str(COOKIES_PATH),
+        f"ytsearch5:{q} official audio",
+    ]
+    rc, out, err = await run_cmd(cmd, timeout=35.0)
+    if rc == 0 and out.strip():
+        try:
+            entries = json.loads(out).get("entries") or []
+        except Exception:
+            entries = []
+        scored = []
+        for e in entries:
+            vid = str(e.get("id") or "")
+            if not YT_ID_RE.match(vid) or vid == yt_id:
+                continue
+            sc = score_candidate(
+                artist, title, expected,
+                e.get("title") or "",
+                e.get("channel") or e.get("uploader") or "",
+                e.get("duration") or 0,
+            )
+            if sc is not None:
+                scored.append((sc, vid, e.get("title") or ""))
+        scored.sort(key=lambda x: -x[0])
+        out_list = [(vid, label) for _sc, vid, label in scored[:3]]
+    else:
+        last = err.strip().splitlines()[-1] if err.strip() else f"rc {rc}"
+        errors.append("search: " + last[-100:])
+    return out_list
+
+
+async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: str, target: Path) -> Tuple[bool, str]:
+    """Download full audio straight from YouTube with yt-dlp + cookies.
+
+    Uses ytId directly when given; otherwise searches YouTube and ranks results with
+    the shared scoring/rejection rules. download_m4a() keeps the player-client
+    fallbacks and the bgutil PO-token provider, and passes --cookies.
+    """
+    if not cookies_configured():
+        return False, "cookies not configured"
+    errors: list[str] = []
+    candidates: list[Tuple[str, str]] = []
+    if yt_id and YT_ID_RE.match(yt_id):
+        candidates.append((yt_id, "ytId"))
+    if (artist or title) and not candidates:
+        candidates += await _youtube_search_candidates(artist, title, expected, yt_id, errors)
+
+    # If a direct ytId was given, only search YouTube after that ytId fails.
+    can_search_later = bool(candidates) and bool(artist or title)
+    idx = 0
+    while True:
+        if idx >= len(candidates):
+            if can_search_later:
+                can_search_later = False
+                candidates += await _youtube_search_candidates(artist, title, expected, yt_id, errors)
+            if idx >= len(candidates):
+                break
+        vid, label = candidates[idx]
+        idx += 1
+        try:
+            src = await download_m4a(vid)
+        except HTTPException as e:
+            errors.append(f"{vid}: {str(e.detail)[:140]}")
+            continue
+        except Exception as e:
+            errors.append(f"{vid}: {str(e)[:100]}")
+            continue
+        # Copy so the per-video cache (/stream/{yt_id}) is kept by finalize_audio.
+        tmp = CACHE_DIR / f".tmp-ytc-{vid}-{uuid.uuid4().hex[:8]}.m4a"
+        try:
+            shutil.copyfile(src, tmp)
+            ok, why = await finalize_audio(tmp, target, expected)
+        finally:
+            tmp.unlink(missing_ok=True)
+        if ok:
+            return True, f"youtube_cookies:{vid}:{label}"
+        errors.append(f"{vid}: {why}")
+    return False, " | ".join(errors[-3:]) or "no full-length youtube match"
+
+
 def track_cache_path(artist: str, title: str, yt_id: str) -> Path:
     if artist or title:
         key = "t:" + _norm(artist) + "|" + _norm(title)
@@ -690,6 +812,12 @@ async def resolve_track(artist: str, title: str, expected: float, yt_id: str) ->
         tmp_prefix = f".tmp-trk-{uuid.uuid4().hex[:8]}"
         notes = []
         try:
+            if cookies_configured():
+                ok, info = await try_youtube_cookies(artist, title, expected, yt_id, target)
+                if ok:
+                    evict_lru_cache()
+                    return target, False, info
+                notes.append("youtube_cookies: " + info)
             ok, info = await try_invidious(artist, title, expected, yt_id, target, tmp_prefix)
             if ok:
                 evict_lru_cache()
@@ -701,12 +829,6 @@ async def resolve_track(artist: str, title: str, expected: float, yt_id: str) ->
                     evict_lru_cache()
                     return target, False, info
                 notes.append("soundcloud: " + info)
-            if COOKIES_PATH and yt_id and YT_ID_RE.match(yt_id):
-                try:
-                    p = await download_m4a(yt_id)
-                    return p, False, "youtube"
-                except HTTPException as e:
-                    notes.append("youtube: " + str(e.detail)[:120])
             raise HTTPException(status_code=502, detail="No full-track source succeeded: " + " || ".join(notes)[:600])
         finally:
             for p in CACHE_DIR.glob(f"{tmp_prefix}*"):
