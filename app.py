@@ -135,7 +135,7 @@ def active_sources() -> list:
     return ["invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.1.3"
+SERVICE_VERSION = "2.1.4"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -296,7 +296,6 @@ async def download_m4a(yt_id: str) -> Path:
         "--no-part",
         "--no-warnings",
         "--js-runtimes", "node",
-        "--remote-components", "ejs:github",
         "--socket-timeout", "15",
         "--retries", "2",
         "--fragment-retries", "3",
@@ -305,12 +304,12 @@ async def download_m4a(yt_id: str) -> Path:
 
     # Try clients one at a time. Combining clients can abort the whole
     # extraction when any one of them hits YouTube's bot check.
-    m4a_fmt = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[protocol=m3u8_native]/bestaudio"
-    # v2.1.1: at most two fast clients, each capped at 28s, so a failing
-    # request answers (and falls back) within ~1 minute instead of hanging.
+    m4a_fmt = "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/251/bestaudio/best"
+    # v2.1.4: Render free CPU is slow and EJS challenge solving needs time, so
+    # allow 75s for default and 45s for the tv fallback. Both clients accept cookies.
     strategies = [
-        ["--extractor-args", "youtube:player_client=default", "-f", m4a_fmt],
-        ["--extractor-args", "youtube:player_client=visionos", "-f", m4a_fmt],
+        ("default", 75.0),
+        ("tv", 45.0),
     ]
 
     last_err = ""
@@ -324,15 +323,15 @@ async def download_m4a(yt_id: str) -> Path:
                 pass
 
     try:
-        for strat in strategies:
+        for client, attempt_timeout in strategies:
             cleanup_tmps()
-            client = strat[1].split("player_client=", 1)[-1] if len(strat) > 1 else "?"
+            strat = ["--extractor-args", f"youtube:player_client={client}", "-f", m4a_fmt]
             t_start = time.time()
             # Fresh temp copy per attempt so yt-dlp can never rewrite the master.
             with temp_cookies_copy() as ck_copy:
                 cmd = base_args + (["--cookies", ck_copy] if ck_copy else []) + strat + ["-o", out_tpl, url]
                 _log(f"yt-dlp start vid={yt_id} client={client} cookies={bool(ck_copy)}")
-                rc, _out, err = await run_cmd(cmd, timeout=28.0)
+                rc, _out, err = await run_cmd(cmd, timeout=attempt_timeout)
             candidates = [p for p in CACHE_DIR.glob(f"{tmp_prefix}.*") if p.is_file() and p.suffix.lower() != ".ytdl" and p.stat().st_size > 16384]
             size = candidates[0].stat().st_size if candidates else 0
             _log(f"yt-dlp end vid={yt_id} client={client} rc={rc} bytes={size} t={time.time() - t_start:.1f}s stderr={_tail(err)}")
@@ -782,7 +781,7 @@ async def try_soundcloud(artist: str, title: str, expected: float, target: Path,
 
 
 async def _youtube_search_candidates(artist: str, title: str, expected: float, yt_id: str, errors: list) -> list:
-    """Search YouTube (ytsearch5) with cookies and return up to 3 scored (vid, title) candidates."""
+    """Search YouTube (ytsearch5) with cookies and return up to 2 scored (vid, title) candidates."""
     out_list: list = []
     q = f"{artist} {title}".strip()
     t_start = time.time()
@@ -819,7 +818,7 @@ async def _youtube_search_candidates(artist: str, title: str, expected: float, y
             if sc is not None:
                 scored.append((sc, vid, e.get("title") or ""))
         scored.sort(key=lambda x: -x[0])
-        out_list = [(vid, label) for _sc, vid, label in scored[:3]]
+        out_list = [(vid, label) for _sc, vid, label in scored[:2]]
     else:
         last = err.strip().splitlines()[-1] if err.strip() else f"rc {rc}"
         errors.append("search: " + last[-100:])
@@ -843,7 +842,7 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
         candidates += await _youtube_search_candidates(artist, title, expected, yt_id, errors)
 
     # If a direct ytId was given, only search YouTube after that ytId fails.
-    can_search_later = bool(candidates) and bool(artist or title)
+    can_search_later = bool(yt_id and YT_ID_RE.match(yt_id)) and bool(artist or title)
     bot_checked = False
     idx = 0
     while True:
