@@ -135,7 +135,7 @@ def active_sources() -> list:
     return ["invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.1.4"
+SERVICE_VERSION = "2.1.5"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -146,6 +146,8 @@ app.add_middleware(
 )
 
 _locks: dict[str, asyncio.Lock] = {}
+# v2.1.5: Render free tier has ~0.1 vCPU; run only one uncached download (yt-dlp + Node) at a time.
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(1)
 _yt_dlp_version: Optional[str] = None
 
 
@@ -903,38 +905,47 @@ async def resolve_track(artist: str, title: str, expected: float, yt_id: str) ->
         if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
             os.utime(target, None)
             return target, True, "cache"
-        tmp_prefix = f".tmp-trk-{uuid.uuid4().hex[:8]}"
-        notes = []
-        try:
-            t_res = time.time()
-            _log(f"resolve start artist={artist!r} title={title!r} ytId={yt_id!r} expected={expected:.0f} cookies={cookies_configured()}")
-            if cookies_configured():
-                ok, info = await try_youtube_cookies(artist, title, expected, yt_id, target)
-                _log(f"youtube_cookies result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
-                if ok:
-                    evict_lru_cache()
-                    return target, False, info
-                notes.append("youtube_cookies: " + info)
-            ok, info = await try_invidious(artist, title, expected, yt_id, target, tmp_prefix)
-            _log(f"invidious result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
+        # Serialize uncached downloads so concurrent requests cannot starve the CPU.
+        async with DOWNLOAD_SEMAPHORE:
+            if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
+                os.utime(target, None)
+                return target, True, "cache"
+            return await _resolve_track_uncached(artist, title, expected, yt_id, target)
+
+
+async def _resolve_track_uncached(artist: str, title: str, expected: float, yt_id: str, target: Path) -> Tuple[Path, bool, str]:
+    tmp_prefix = f".tmp-trk-{uuid.uuid4().hex[:8]}"
+    notes = []
+    try:
+        t_res = time.time()
+        _log(f"resolve start artist={artist!r} title={title!r} ytId={yt_id!r} expected={expected:.0f} cookies={cookies_configured()}")
+        if cookies_configured():
+            ok, info = await try_youtube_cookies(artist, title, expected, yt_id, target)
+            _log(f"youtube_cookies result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
             if ok:
                 evict_lru_cache()
                 return target, False, info
-            notes.append("invidious: " + info)
-            if artist or title:
-                ok, info = await try_soundcloud(artist, title, expected, target, tmp_prefix)
-                _log(f"soundcloud result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
-                if ok:
-                    evict_lru_cache()
-                    return target, False, info
-                notes.append("soundcloud: " + info)
-            raise HTTPException(status_code=502, detail="No full-track source succeeded: " + " || ".join(notes)[:600])
-        finally:
-            for p in CACHE_DIR.glob(f"{tmp_prefix}*"):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            notes.append("youtube_cookies: " + info)
+        ok, info = await try_invidious(artist, title, expected, yt_id, target, tmp_prefix)
+        _log(f"invidious result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
+        if ok:
+            evict_lru_cache()
+            return target, False, info
+        notes.append("invidious: " + info)
+        if artist or title:
+            ok, info = await try_soundcloud(artist, title, expected, target, tmp_prefix)
+            _log(f"soundcloud result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
+            if ok:
+                evict_lru_cache()
+                return target, False, info
+            notes.append("soundcloud: " + info)
+        raise HTTPException(status_code=502, detail="No full-track source succeeded: " + " || ".join(notes)[:600])
+    finally:
+        for p in CACHE_DIR.glob(f"{tmp_prefix}*"):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @app.api_route("/stream-track", methods=["GET", "HEAD"])
