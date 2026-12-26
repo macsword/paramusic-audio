@@ -137,7 +137,7 @@ def active_sources() -> list:
     return [first, "invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.2.1"
+SERVICE_VERSION = "2.2.2"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -328,8 +328,11 @@ async def download_m4a(yt_id: str, expected: float = 0.0) -> Path:
         "--no-warnings",
         "--js-runtimes", "node",
         "--socket-timeout", "15",
-        "--retries", "2",
-        "--fragment-retries", "3",
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "--file-access-retries", "5",
+        # Default is to skip unavailable fragments, which silently yields a truncated file.
+        "--abort-on-unavailable-fragments",
         "--concurrent-fragments", "8",
     ]
 
@@ -703,13 +706,14 @@ def is_duration_valid(actual_sec: float, expected_sec: float) -> bool:
     except (TypeError, ValueError):
         expected = 0.0
     if expected >= 60:
-        if actual < max(45.0, expected * 0.60):
+        # v2.2.2: 85% so a 196.3s cut of a 242s song (No Time To Die) is rejected.
+        if actual < max(45.0, expected * 0.85):
             return False
         if actual > max(expected * 2.5, expected + 300):
             return False
         return True
     if expected > 0:
-        return actual >= expected * 0.5
+        return actual >= max(20.0, expected * 0.85)
     # Unknown expected duration: 30-39s previews/Shorts are not full tracks.
     return actual >= 45.0
 
@@ -888,6 +892,8 @@ async def try_soundcloud(artist: str, title: str, expected: float, target: Path,
             p.unlink(missing_ok=True)
         rc, _, err = await run_cmd(
             [YTDLP_BIN, "--no-playlist", "--no-warnings", "--no-part", "--socket-timeout", "15",
+             "--retries", "10", "--fragment-retries", "10", "--file-access-retries", "5",
+             "--abort-on-unavailable-fragments",
              "--concurrent-fragments", "8", "-f", "bestaudio", "-o", out_tpl, url],
             timeout=28.0,
         )

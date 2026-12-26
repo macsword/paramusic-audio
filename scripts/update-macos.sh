@@ -6,9 +6,9 @@ launchctl kickstart -k "gui/$(id -u)/com.macsword.paramusic-audio"
 sleep 3
 HEALTH="$(curl -fsS --max-time 10 http://127.0.0.1:8787/health)"
 echo "$HEALTH"
-if printf '%s' "$HEALTH" | grep -q '"version":"2.2.1"\|"version": "2.2.1"'; then
-  echo "paramusic-audio 2.2.1 is running."
+if printf '%s' "$HEALTH" | grep -q '"version":"2.2.2"\|"version": "2.2.2"'; then
+  echo "paramusic-audio 2.2.2 is running."
 else
-  echo "WARNING: health did not report version 2.2.1" >&2
+  echo "WARNING: health did not report version 2.2.2" >&2
   exit 1
 fi
