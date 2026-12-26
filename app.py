@@ -65,7 +65,8 @@ if COOKIES_PATH is None:
     _cookies_file = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     if _cookies_file:
         try:
-            _fp = Path(_cookies_file)
+            # expanduser so "~/..." works when the service runs under launchd on macOS
+            _fp = Path(_cookies_file).expanduser()
             if _fp.is_file() and _fp.stat().st_size > 0:
                 COOKIES_PATH = _fp
         except OSError:
@@ -130,12 +131,13 @@ def cookies_configured() -> bool:
 
 
 def active_sources() -> list:
-    if cookies_configured():
-        return ["youtube_cookies", "invidious", "soundcloud"]
-    return ["invidious", "soundcloud"]
+    # v2.2.0: YouTube via yt-dlp is tried first with or without cookies (a home Mac on a
+    # residential/VPN IP usually does not need cookies).
+    first = "youtube_cookies" if cookies_configured() else "youtube"
+    return [first, "invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.1.5"
+SERVICE_VERSION = "2.2.0"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -147,7 +149,15 @@ app.add_middleware(
 
 _locks: dict[str, asyncio.Lock] = {}
 # v2.1.5: Render free tier has ~0.1 vCPU; run only one uncached download (yt-dlp + Node) at a time.
-DOWNLOAD_SEMAPHORE = asyncio.Semaphore(1)
+# v2.2.0: configurable; a strong home Mac can run several downloads in parallel (DOWNLOAD_CONCURRENCY=3).
+try:
+    DOWNLOAD_CONCURRENCY = max(1, int(os.environ.get("DOWNLOAD_CONCURRENCY", "1")))
+except ValueError:
+    DOWNLOAD_CONCURRENCY = 1
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+
+# bgutil PO-token HTTP provider (started by start.sh inside the Docker image on 127.0.0.1:4416).
+POT_SERVER_URL = (os.environ.get("POT_SERVER_URL", "").strip() or "http://127.0.0.1:4416").rstrip("/")
 _yt_dlp_version: Optional[str] = None
 
 
@@ -168,7 +178,7 @@ def get_yt_dlp_version() -> str:
 
 def check_pot_server() -> bool:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=0.6) as resp:
+        with urllib.request.urlopen(POT_SERVER_URL + "/ping", timeout=0.6) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -255,6 +265,26 @@ def _tail(err: str, n: int = 300) -> str:
     return " / ".join(lines[-3:])[-n:]
 
 
+_pot_cache = {"t": 0.0, "ok": False}
+
+
+def pot_provider_args() -> list:
+    """yt-dlp args for the bgutil PO-token provider.
+
+    When the bgutil HTTP server answers /ping, point the plugin at it explicitly.
+    When it is not reachable (e.g. a home Mac without bgutil), disable plugin loading so the
+    installed bgutil plugin never tries to reach 127.0.0.1:4416 (no wasted time, no warnings).
+    The result is cached for 30 seconds.
+    """
+    now = time.time()
+    if now - _pot_cache["t"] > 30:
+        _pot_cache["ok"] = check_pot_server()
+        _pot_cache["t"] = now
+    if _pot_cache["ok"]:
+        return ["--extractor-args", "youtubepot-bgutilhttp:base_url=" + POT_SERVER_URL]
+    return ["--no-plugin-dirs"]
+
+
 async def run_cmd(args: list[str], timeout: float = 90.0) -> Tuple[int, str, str]:
     # Own session so a timeout kills yt-dlp together with any node/ffmpeg children.
     proc = await asyncio.create_subprocess_exec(
@@ -306,6 +336,7 @@ async def download_m4a(yt_id: str) -> Path:
 
     # Try clients one at a time. Combining clients can abort the whole
     # extraction when any one of them hits YouTube's bot check.
+    base_args += pot_provider_args()
     m4a_fmt = "140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/251/bestaudio/best"
     # v2.1.4: Render free CPU is slow and EJS challenge solving needs time, so
     # allow 75s for default and 45s for the tv fallback. Both clients accept cookies.
@@ -422,6 +453,7 @@ async def health():
         "cache_mb": size_mb,
         "cache_max_mb": CACHE_MAX_MB,
         "pot_server": check_pot_server(),
+        "download_concurrency": DOWNLOAD_CONCURRENCY,
         "auth_enabled": bool(AUDIO_API_SECRET),
         "version": SERVICE_VERSION,
         "cookies_configured": cookies_configured(),
@@ -527,9 +559,10 @@ async def search_youtube(
 #     1. YouTube via yt-dlp with --cookies (ytId directly, else ytsearch5 + scoring)
 #     2. Invidious public API (YouTube audio proxied by the instance, no cookies)
 #     3. SoundCloud via yt-dlp (full-length, non-DRM, non-preview uploads only)
-#   Without cookies:
-#     1. Invidious
-#     2. SoundCloud
+#   Without cookies (v2.2.0, e.g. a home Mac with a residential/VPN IP):
+#     1. YouTube via yt-dlp without --cookies (ytId directly, else ytsearch5 + scoring)
+#     2. Invidious
+#     3. SoundCloud
 # ---------------------------------------------------------------------------
 
 FFPROBE_BIN = os.environ.get("FFPROBE_BIN") or shutil.which("ffprobe") or "ffprobe"
@@ -783,7 +816,7 @@ async def try_soundcloud(artist: str, title: str, expected: float, target: Path,
 
 
 async def _youtube_search_candidates(artist: str, title: str, expected: float, yt_id: str, errors: list) -> list:
-    """Search YouTube (ytsearch5) with cookies and return up to 2 scored (vid, title) candidates."""
+    """Search YouTube (ytsearch5), with cookies when configured, and return up to 2 scored (vid, title) candidates."""
     out_list: list = []
     q = f"{artist} {title}".strip()
     t_start = time.time()
@@ -795,7 +828,7 @@ async def _youtube_search_candidates(artist: str, title: str, expected: float, y
             "--dump-single-json",
             "--no-warnings",
             "--socket-timeout", "15",
-        ]
+        ] + pot_provider_args()
         if ck_copy:
             cmd += ["--cookies", ck_copy]
         cmd.append(f"ytsearch5:{q} official audio")
@@ -828,14 +861,14 @@ async def _youtube_search_candidates(artist: str, title: str, expected: float, y
 
 
 async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: str, target: Path) -> Tuple[bool, str]:
-    """Download full audio straight from YouTube with yt-dlp + cookies.
+    """Download full audio straight from YouTube with yt-dlp (with or without cookies).
 
     Uses ytId directly when given; otherwise searches YouTube and ranks results with
     the shared scoring/rejection rules. download_m4a() keeps the player-client
-    fallbacks and the bgutil PO-token provider, and passes --cookies.
+    fallbacks and the bgutil PO-token provider, and passes --cookies when configured.
+    v2.2.0: also runs without cookies (home Mac on a residential/VPN IP).
     """
-    if not cookies_configured():
-        return False, "cookies not configured"
+    label_prefix = "youtube_cookies" if cookies_configured() else "youtube"
     errors: list[str] = []
     candidates: list[Tuple[str, str]] = []
     if yt_id and YT_ID_RE.match(yt_id):
@@ -862,7 +895,7 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
             errors.append(f"{vid}: {str(e.detail)[:140]}")
             if "not a bot" in str(e.detail):
                 bot_checked = True
-                _log("youtube_cookies: bot-check from YouTube; not trying more candidates")
+                _log(f"{label_prefix}: bot-check from YouTube; not trying more candidates")
                 break
             continue
         except Exception as e:
@@ -876,7 +909,7 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
         finally:
             tmp.unlink(missing_ok=True)
         if ok:
-            return True, f"youtube_cookies:{vid}:{label}"
+            return True, f"{label_prefix}:{vid}:{label}"
         errors.append(f"{vid}: {why}")
     return False, " | ".join(errors[-3:]) or "no full-length youtube match"
 
@@ -919,13 +952,14 @@ async def _resolve_track_uncached(artist: str, title: str, expected: float, yt_i
     try:
         t_res = time.time()
         _log(f"resolve start artist={artist!r} title={title!r} ytId={yt_id!r} expected={expected:.0f} cookies={cookies_configured()}")
-        if cookies_configured():
-            ok, info = await try_youtube_cookies(artist, title, expected, yt_id, target)
-            _log(f"youtube_cookies result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
-            if ok:
-                evict_lru_cache()
-                return target, False, info
-            notes.append("youtube_cookies: " + info)
+        # v2.2.0: try YouTube directly whether or not cookies are configured.
+        yt_label = "youtube_cookies" if cookies_configured() else "youtube"
+        ok, info = await try_youtube_cookies(artist, title, expected, yt_id, target)
+        _log(f"{yt_label} result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
+        if ok:
+            evict_lru_cache()
+            return target, False, info
+        notes.append(yt_label + ": " + info)
         ok, info = await try_invidious(artist, title, expected, yt_id, target, tmp_prefix)
         _log(f"invidious result ok={ok} info={info[:300]} t={time.time() - t_res:.1f}s")
         if ok:
