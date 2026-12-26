@@ -137,7 +137,7 @@ def active_sources() -> list:
     return [first, "invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.2.0"
+SERVICE_VERSION = "2.2.1"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -312,10 +312,9 @@ async def run_cmd(args: list[str], timeout: float = 90.0) -> Tuple[int, str, str
     return proc.returncode or 0, stdout_b.decode("utf-8", "replace"), stderr_b.decode("utf-8", "replace")
 
 
-async def download_m4a(yt_id: str) -> Path:
+async def download_m4a(yt_id: str, expected: float = 0.0) -> Path:
     target = CACHE_DIR / f"{yt_id}.m4a"
-    if target.is_file() and target.stat().st_size > 16384:
-        os.utime(target, None)
+    if await accept_cached_file(target, expected, 16384):
         return target
 
     url = f"https://www.youtube.com/watch?v={yt_id}"
@@ -400,6 +399,18 @@ async def download_m4a(yt_id: str) -> Path:
             os.replace(remux_tmp, target)
             downloaded_file.unlink(missing_ok=True)
 
+        fresh_dur = await probe_duration(target)
+        if not is_duration_valid(fresh_dur, expected):
+            _log(
+                f"rejecting invalid download vid={yt_id} duration={fresh_dur:.1f}s "
+                f"expected={float(expected or 0):.1f}s"
+            )
+            _delete_cached(target)
+            raise HTTPException(
+                status_code=502,
+                detail=f"invalid duration {fresh_dur:.1f}s vs expected {float(expected or 0):.0f}s",
+            )
+        _write_duration_meta(target, fresh_dur)
         os.utime(target, None)
         evict_lru_cache()
         return target
@@ -409,8 +420,7 @@ async def download_m4a(yt_id: str) -> Path:
 
 async def ensure_cached(yt_id: str) -> Tuple[Path, bool]:
     target = CACHE_DIR / f"{yt_id}.m4a"
-    if target.is_file() and target.stat().st_size > 16384:
-        os.utime(target, None)
+    if await accept_cached_file(target, 0.0, 16384):
         return target, True
 
     lock = _locks.get(yt_id)
@@ -419,8 +429,7 @@ async def ensure_cached(yt_id: str) -> Tuple[Path, bool]:
         _locks[yt_id] = lock
 
     async with lock:
-        if target.is_file() and target.stat().st_size > 16384:
-            os.utime(target, None)
+        if await accept_cached_file(target, 0.0, 16384):
             return target, True
         path = await download_m4a(yt_id)
         return path, False
@@ -677,6 +686,84 @@ def _http_download(url: str, dest: Path, timeout: float = 60.0, max_bytes: int =
     return total
 
 
+def is_duration_valid(actual_sec: float, expected_sec: float) -> bool:
+    """Reject truncated/preview files and accidental long compilations.
+
+    v2.2.1: a 39.4s preview of a ~198s song (Ashe - Stop The Wedding!) was cached
+    and kept being served. Validate the probed duration against the expected one.
+    """
+    try:
+        actual = float(actual_sec) if actual_sec is not None else 0.0
+    except (TypeError, ValueError):
+        return False
+    if actual <= 0:
+        return False
+    try:
+        expected = float(expected_sec or 0)
+    except (TypeError, ValueError):
+        expected = 0.0
+    if expected >= 60:
+        if actual < max(45.0, expected * 0.60):
+            return False
+        if actual > max(expected * 2.5, expected + 300):
+            return False
+        return True
+    if expected > 0:
+        return actual >= expected * 0.5
+    # Unknown expected duration: 30-39s previews/Shorts are not full tracks.
+    return actual >= 45.0
+
+
+def _meta_path(path: Path) -> Path:
+    return path.with_suffix(".json")
+
+
+def _delete_cached(path: Path) -> None:
+    for p in (path, _meta_path(path)):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_duration_meta(path: Path, duration: float) -> None:
+    try:
+        _meta_path(path).write_text(json.dumps({"duration": round(float(duration), 2)}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+async def cached_duration(path: Path) -> float:
+    meta = _meta_path(path)
+    if meta.is_file():
+        try:
+            d = float(json.loads(meta.read_text(encoding="utf-8")).get("duration") or 0)
+            if d > 0:
+                return d
+        except Exception:
+            pass
+    dur = await probe_duration(path)
+    if dur > 0:
+        _write_duration_meta(path, dur)
+    return dur
+
+
+async def accept_cached_file(path: Path, expected: float, min_size: int) -> bool:
+    """True if a cached file exists and its duration is valid; otherwise evict it."""
+    if not (path.is_file() and path.stat().st_size > min_size):
+        return False
+    dur = await cached_duration(path)
+    if is_duration_valid(dur, expected):
+        os.utime(path, None)
+        return True
+    _log(
+        f"evicting invalid short cache file={path.name} duration={dur:.1f}s "
+        f"expected={float(expected or 0):.1f}s"
+    )
+    _delete_cached(path)
+    return False
+
+
 async def probe_duration(path: Path) -> float:
     rc, out, _ = await run_cmd(
         [FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
@@ -696,10 +783,8 @@ async def finalize_audio(src: Path, target: Path, expected: float) -> Tuple[bool
     if size < MIN_FULL_BYTES:
         return False, f"too small ({size} bytes)"
     dur = await probe_duration(src)
-    if dur and dur <= 35:
-        return False, f"preview duration {dur:.0f}s"
-    if expected >= 60 and dur and dur < max(60.0, expected * 0.7):
-        return False, f"short duration {dur:.0f}s vs expected {expected:.0f}s"
+    if not is_duration_valid(dur, expected):
+        return False, f"invalid duration {dur:.1f}s vs expected {float(expected or 0):.0f}s"
     with open(src, "rb") as f:
         head = f.read(12)
     is_mp4 = len(head) >= 8 and head[4:8] == b"ftyp"
@@ -722,7 +807,12 @@ async def finalize_audio(src: Path, target: Path, expected: float) -> Tuple[bool
     os.replace(tmp_out, target)
     if src != target:
         src.unlink(missing_ok=True)
-    return True, f"{dur:.0f}s"
+    final_dur = await probe_duration(target)
+    if not is_duration_valid(final_dur, expected):
+        _delete_cached(target)
+        return False, f"invalid duration {final_dur:.1f}s vs expected {float(expected or 0):.0f}s"
+    _write_duration_meta(target, final_dur or dur)
+    return True, f"{(final_dur or dur):.0f}s"
 
 
 async def try_invidious(artist: str, title: str, expected: float, yt_id: str, target: Path, tmp_prefix: str) -> Tuple[bool, str]:
@@ -890,7 +980,7 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
         vid, label = candidates[idx]
         idx += 1
         try:
-            src = await download_m4a(vid)
+            src = await download_m4a(vid, expected)
         except HTTPException as e:
             errors.append(f"{vid}: {str(e.detail)[:140]}")
             if "not a bot" in str(e.detail):
@@ -911,6 +1001,11 @@ async def try_youtube_cookies(artist: str, title: str, expected: float, yt_id: s
         if ok:
             return True, f"{label_prefix}:{vid}:{label}"
         errors.append(f"{vid}: {why}")
+        if "duration" in why:
+            # Drop the per-video cache too, so /stream/{yt_id} cannot keep serving it,
+            # and let the loop fall through to an artist+title YouTube search.
+            _log(f"{label_prefix}: rejected {vid} ({label}): {why}")
+            _delete_cached(src)
     return False, " | ".join(errors[-3:]) or "no full-length youtube match"
 
 
@@ -925,8 +1020,7 @@ def track_cache_path(artist: str, title: str, yt_id: str) -> Path:
 
 async def resolve_track(artist: str, title: str, expected: float, yt_id: str) -> Tuple[Path, bool, str]:
     target = track_cache_path(artist, title, yt_id)
-    if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
-        os.utime(target, None)
+    if await accept_cached_file(target, expected, MIN_FULL_BYTES):
         return target, True, "cache"
 
     lock_key = target.name
@@ -935,13 +1029,11 @@ async def resolve_track(artist: str, title: str, expected: float, yt_id: str) ->
         lock = asyncio.Lock()
         _locks[lock_key] = lock
     async with lock:
-        if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
-            os.utime(target, None)
+        if await accept_cached_file(target, expected, MIN_FULL_BYTES):
             return target, True, "cache"
         # Serialize uncached downloads so concurrent requests cannot starve the CPU.
         async with DOWNLOAD_SEMAPHORE:
-            if target.is_file() and target.stat().st_size > MIN_FULL_BYTES:
-                os.utime(target, None)
+            if await accept_cached_file(target, expected, MIN_FULL_BYTES):
                 return target, True, "cache"
             return await _resolve_track_uncached(artist, title, expected, yt_id, target)
 
