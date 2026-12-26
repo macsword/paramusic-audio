@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import contextmanager
 import difflib
 import hashlib
 import html
@@ -10,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import signal
 import subprocess
 import time
@@ -44,8 +46,17 @@ if _cookies_b64:
         _decoded = base64.b64decode(_cookies_b64)
         if _decoded.strip():
             _cp = Path("/tmp/pm-cookies.txt")
-            _cp.write_bytes(_decoded)
-            os.chmod(_cp, 0o600)
+            # A previous run may have left this file read-only (0o400); replace it.
+            try:
+                if _cp.exists() or _cp.is_symlink():
+                    _cp.unlink()
+            except OSError:
+                pass
+            _fd = os.open(str(_cp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(_fd, "wb") as _fh:
+                _fh.write(_decoded)
+            # Master copy is read-only; yt-dlp only ever sees a temporary copy.
+            os.chmod(_cp, 0o400)
             COOKIES_PATH = _cp
     except Exception:
         COOKIES_PATH = None
@@ -81,6 +92,35 @@ def cookie_diagnostics() -> dict:
     return info
 
 
+@contextmanager
+def temp_cookies_copy():
+    """Yield a fresh, private copy of the master cookies file for one yt-dlp run.
+
+    yt-dlp rewrites the file given to --cookies when it exits, which can drop
+    rotated/invalidated session cookies from the master. So the master
+    (COOKIES_PATH) is never passed to yt-dlp directly: each invocation gets its
+    own copy (0o600), which is deleted afterwards. Yields None when no cookies
+    are configured.
+    """
+    tmp_path: Optional[str] = None
+    try:
+        if COOKIES_PATH and COOKIES_PATH.is_file():
+            tf = tempfile.NamedTemporaryFile(prefix="pm-ck-", suffix=".txt", delete=False)
+            tmp_path = tf.name
+            tf.close()
+            shutil.copyfile(COOKIES_PATH, tmp_path)
+            os.chmod(tmp_path, 0o600)
+        yield tmp_path
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
 def cookies_configured() -> bool:
     """True when a non-empty YouTube cookies file is available for yt-dlp."""
     try:
@@ -95,7 +135,7 @@ def active_sources() -> list:
     return ["invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.1.2"
+SERVICE_VERSION = "2.1.3"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -262,8 +302,6 @@ async def download_m4a(yt_id: str) -> Path:
         "--fragment-retries", "3",
         "--concurrent-fragments", "8",
     ]
-    if COOKIES_PATH and COOKIES_PATH.is_file():
-        base_args += ["--cookies", str(COOKIES_PATH)]
 
     # Try clients one at a time. Combining clients can abort the whole
     # extraction when any one of them hits YouTube's bot check.
@@ -288,11 +326,13 @@ async def download_m4a(yt_id: str) -> Path:
     try:
         for strat in strategies:
             cleanup_tmps()
-            cmd = base_args + strat + ["-o", out_tpl, url]
             client = strat[1].split("player_client=", 1)[-1] if len(strat) > 1 else "?"
             t_start = time.time()
-            _log(f"yt-dlp start vid={yt_id} client={client} cookies={bool(COOKIES_PATH)}")
-            rc, _out, err = await run_cmd(cmd, timeout=28.0)
+            # Fresh temp copy per attempt so yt-dlp can never rewrite the master.
+            with temp_cookies_copy() as ck_copy:
+                cmd = base_args + (["--cookies", ck_copy] if ck_copy else []) + strat + ["-o", out_tpl, url]
+                _log(f"yt-dlp start vid={yt_id} client={client} cookies={bool(ck_copy)}")
+                rc, _out, err = await run_cmd(cmd, timeout=28.0)
             candidates = [p for p in CACHE_DIR.glob(f"{tmp_prefix}.*") if p.is_file() and p.suffix.lower() != ".ytdl" and p.stat().st_size > 16384]
             size = candidates[0].stat().st_size if candidates else 0
             _log(f"yt-dlp end vid={yt_id} client={client} rc={rc} bytes={size} t={time.time() - t_start:.1f}s stderr={_tail(err)}")
@@ -745,18 +785,20 @@ async def _youtube_search_candidates(artist: str, title: str, expected: float, y
     """Search YouTube (ytsearch5) with cookies and return up to 3 scored (vid, title) candidates."""
     out_list: list = []
     q = f"{artist} {title}".strip()
-    cmd = [
-        YTDLP_BIN,
-        "--flat-playlist",
-        "--dump-single-json",
-        "--no-warnings",
-        "--socket-timeout", "15",
-        "--cookies", str(COOKIES_PATH),
-        f"ytsearch5:{q} official audio",
-    ]
     t_start = time.time()
     _log(f"ytsearch start q={q!r}")
-    rc, out, err = await run_cmd(cmd, timeout=28.0)
+    with temp_cookies_copy() as ck_copy:
+        cmd = [
+            YTDLP_BIN,
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            "--socket-timeout", "15",
+        ]
+        if ck_copy:
+            cmd += ["--cookies", ck_copy]
+        cmd.append(f"ytsearch5:{q} official audio")
+        rc, out, err = await run_cmd(cmd, timeout=28.0)
     _log(f"ytsearch end rc={rc} t={time.time() - t_start:.1f}s out_bytes={len(out)} stderr={_tail(err)}")
     if rc == 0 and out.strip():
         try:
