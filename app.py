@@ -137,7 +137,7 @@ def active_sources() -> list:
     return [first, "invidious", "soundcloud"]
 
 
-SERVICE_VERSION = "2.2.2"
+SERVICE_VERSION = "2.2.3"
 APP_VERSION = SERVICE_VERSION
 app = FastAPI(title="ParaMusic Audio Microservice", version=SERVICE_VERSION)
 app.add_middleware(
@@ -1080,6 +1080,53 @@ async def _resolve_track_uncached(artist: str, title: str, expected: float, yt_i
                 pass
 
 
+async def find_cached_track(artist: str, title: str, duration: float, yt_id: str) -> Optional[Path]:
+    """Look only at local cache. Never search or download."""
+    artist, title, yt_id = artist.strip(), title.strip(), yt_id.strip()
+    if yt_id and not YT_ID_RE.match(yt_id):
+        yt_id = ""
+    if not (artist or title or yt_id):
+        return None
+    path = track_cache_path(artist, title, yt_id)
+    if await accept_cached_file(path, float(duration or 0), MIN_FULL_BYTES):
+        return path
+    return None
+
+
+async def cache_check_response(artist: str, title: str, duration: float, yt_id: str):
+    path = await find_cached_track(artist, title, duration, yt_id)
+    if path is None:
+        return JSONResponse(status_code=404, content={"ok": False, "cache_hit": False},
+                            headers={"Cache-Control": "no-store"})
+    try:
+        size = path.stat().st_size
+        dur = await cached_duration(path)
+    except OSError:
+        return JSONResponse(status_code=404, content={"ok": False, "cache_hit": False})
+    yt = yt_id.strip()
+    return JSONResponse(content={
+        "ok": True,
+        "cache_hit": True,
+        "source": "cache",
+        "bytes": size,
+        "duration": round(dur, 1),
+        "ytId": yt if YT_ID_RE.match(yt) else "",
+    }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/cache-check")
+async def cache_check(
+    request: Request,
+    artist: str = Query("", max_length=200),
+    title: str = Query("", max_length=300),
+    duration: float = Query(0, ge=0),
+    ytId: str = Query("", max_length=20),
+):
+    """Dedicated probe: older servers return 404 here without starting a download."""
+    verify_auth(request)
+    return await cache_check_response(artist, title, duration, ytId)
+
+
 @app.api_route("/stream-track", methods=["GET", "HEAD"])
 async def stream_track(
     request: Request,
@@ -1087,6 +1134,7 @@ async def stream_track(
     title: str = Query("", max_length=300),
     duration: float = Query(0, ge=0),
     ytId: str = Query("", max_length=20),
+    cache_only: int = Query(0),
 ):
     verify_auth(request)
     artist, title, ytId = artist.strip(), title.strip(), ytId.strip()
@@ -1095,7 +1143,13 @@ async def stream_track(
     if not (artist or title or ytId):
         raise HTTPException(status_code=400, detail="artist/title or ytId required")
 
-    path, cache_hit, source = await resolve_track(artist, title, float(duration or 0), ytId)
+    if cache_only:
+        cached_path = await find_cached_track(artist, title, float(duration or 0), ytId)
+        if cached_path is None:
+            return JSONResponse(status_code=404, content={"ok": False, "cache_hit": False})
+        path, cache_hit, source = cached_path, True, "cache"
+    else:
+        path, cache_hit, source = await resolve_track(artist, title, float(duration or 0), ytId)
     file_size = path.stat().st_size
     base_headers = {
         "Content-Type": "audio/mp4",
@@ -1129,9 +1183,12 @@ async def resolve_track_info(
     title: str = Query("", max_length=300),
     duration: float = Query(0, ge=0),
     ytId: str = Query("", max_length=20),
+    cache_only: int = Query(0),
 ):
     """Resolve + cache a track and report source, size and duration (diagnostics)."""
     verify_auth(request)
+    if cache_only:
+        return await cache_check_response(artist, title, float(duration or 0), ytId)
     ytId = ytId.strip() if YT_ID_RE.match(ytId.strip() or "") else ""
     t0 = time.time()
     path, hit, source = await resolve_track(artist.strip(), title.strip(), float(duration or 0), ytId)
